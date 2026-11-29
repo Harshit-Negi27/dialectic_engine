@@ -14,7 +14,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 import time
 import math
-from backend.database import init_db, get_cached_analysis, save_analysis_to_cache
+import re
+from datetime import datetime, date
 from backend.youtube_utils import get_transcript_text
 
 env_path = Path(__file__).parent / ".env"
@@ -168,15 +169,55 @@ async def _safe_llm_json_counterpoint(messages: list, temperature: float = 0.2, 
     return data, fallback_model, latency
 
 
-async def agent_judge_card(claim: str, counterpoint: str, cited_sources_text: str) -> dict:
-    """Judge step (Task 10): Evaluates drafted counterpoint cards at temperature 0.
-    Input: claim, counterpoint, cited source text.
+def extract_source_publish_date(source: dict) -> str:
+    """Extract source publish date from Tavily's published_date, or URL, or content snippet.
+    Returns ISO date (YYYY-MM-DD or YYYY-MM or YYYY) or 'unknown'."""
+    pub_date = str(source.get("published_date") or "").strip()
+    if pub_date and pub_date.lower() != "none":
+        # Sometimes ISO timestamp e.g. 2024-03-15T00:00:00Z
+        match_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", pub_date)
+        if match_iso:
+            return match_iso.group(1)
+        match_year = re.search(r"\b(20\d{2})\b", pub_date)
+        if match_year:
+            return match_year.group(1)
+        return pub_date[:10]
+
+    url = source.get("url", "")
+    # Check for YYYY/MM/DD or YYYY-MM-DD or /YYYY/MM/ or /YYYY/ in URL
+    match_url_full = re.search(r"/(20\d{2})[-/](0[1-9]|1[0-2])[-/](0[1-9]|[12]\d|3[01])", url)
+    if match_url_full:
+        return f"{match_url_full.group(1)}-{match_url_full.group(2)}-{match_url_full.group(3)}"
+    match_url_month = re.search(r"/(20\d{2})/(0[1-9]|1[0-2])/", url)
+    if match_url_month:
+        return f"{match_url_month.group(1)}-{match_url_month.group(2)}"
+    match_url_year = re.search(r"/(20\d{2})/", url)
+    if match_url_year:
+        return match_url_year.group(1)
+
+    content = source.get("content", "")[:1000]
+    match_content = re.search(r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},\s+(20\d{2})\b", content, re.IGNORECASE)
+    if match_content:
+        return match_content.group(0)
+    match_content_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", content)
+    if match_content_iso:
+        return match_content_iso.group(1)
+
+    return "unknown"
+
+
+async def agent_judge_card(claim: str, counterpoint: str, cited_sources_info: list[dict], today_date: str = None) -> dict:
+    """Judge step (Task 10 & 11): Evaluates drafted counterpoint cards at temperature 0.
+    Input: claim, counterpoint, cited_sources_info (list of dict with url, publish_date, content), today_date.
     Output JSON:
     {
       "argues_against": "yes|partly|no",
       "same_topic_and_scope": "yes|no",
       "evidence_period_matches": "yes|no|unclear"
     }"""
+    if not today_date:
+        today_date = date.today().isoformat()
+
     target_model = JUDGE_MODEL or "gpt-4o"
     system_prompt = (
         "You are a strict, impartial editorial judge evaluating counterpoint cards. "
@@ -184,15 +225,31 @@ async def agent_judge_card(claim: str, counterpoint: str, cited_sources_text: st
         "Definitions:\n"
         "- argues_against: 'yes' if the evidence and counterpoint clearly contradict or limit the claim as worded; 'partly' if it complicates or qualifies it; 'no' if it agrees with the claim, argues a strawman, or provides no real counter-evidence.\n"
         "- same_topic_and_scope: 'yes' if the counterpoint addresses what the claim asserts in topic, population, and metric; 'no' if it shifts scope (e.g. general population vs business surveys, different definitions).\n"
-        "- evidence_period_matches: 'yes' if the timeframe of the evidence is appropriate for the claim; 'no' if outdated historical data is used to rebut a claim about a recent trend; 'unclear' if timeframe cannot be determined.\n"
+        "- evidence_period_matches: Evaluate evidence freshness relative to Today's Date. "
+        "STRICT PERIOD RULE: If the claim is about the current state, an ongoing situation, or a recent trend, and the newest cited evidence is over 18 months old (relative to Today's Date) or has an unknown date, evidence_period_matches MUST be 'no'. "
+        "If evidence is within 18 months or appropriately matches the historical claim timeframe, answer 'yes'. If timeframe cannot be established, answer 'unclear'.\n"
         "Return ONLY a valid JSON object with exactly these three keys."
     )
-    user_prompt = f"""Claim: "{claim}"
+
+    sources_block_lines = []
+    source_dates_summary = []
+    for i, s in enumerate(cited_sources_info, start=1):
+        s_url = s.get("url", "")
+        s_date = s.get("publish_date", "unknown")
+        s_content = (s.get("content", "") or "")[:800]
+        sources_block_lines.append(f"[{i}] URL: {s_url}\nPublish Date: {s_date}\nContent: {s_content}")
+        source_dates_summary.append(f"[{i}] {s_date} ({s_url})")
+
+    sources_block_text = "\n\n".join(sources_block_lines)
+
+    user_prompt = f"""Today's Date: {today_date}
+
+Claim: "{claim}"
 
 Drafted Counterpoint: "{counterpoint}"
 
-Cited Source Text:
-{cited_sources_text[:4000]}
+Cited Sources with Detected Publish Dates:
+{sources_block_text[:4000]}
 
 Return JSON:
 {{
@@ -232,9 +289,10 @@ Return JSON:
         return {
             "argues_against": "no",
             "same_topic_and_scope": "no",
-            "evidence_period_matches": "unclear",
+            "evidence_period_matches": "no",
             "model_used": model_used,
             "latency": latency,
+            "source_dates": source_dates_summary,
             "error": "Failed to obtain JSON from judge"
         }
 
@@ -250,19 +308,28 @@ Return JSON:
     if evidence_period_matches not in ("yes", "no", "unclear"):
         evidence_period_matches = "unclear"
 
-    passes = (
+    # Enforce rule: In enforce mode, "unclear" is treated as "no" (handled in pipeline or passes flag)
+    passes_log = (
         argues_against in ("yes", "partly")
         and same_topic_and_scope == "yes"
         and evidence_period_matches != "no"
+    )
+    passes_enforce = (
+        argues_against in ("yes", "partly")
+        and same_topic_and_scope == "yes"
+        and evidence_period_matches == "yes"
     )
 
     return {
         "argues_against": argues_against,
         "same_topic_and_scope": same_topic_and_scope,
         "evidence_period_matches": evidence_period_matches,
-        "passes": passes,
+        "passes_log": passes_log,
+        "passes_enforce": passes_enforce,
         "model_used": model_used,
-        "latency": latency
+        "latency": latency,
+        "source_dates": source_dates_summary,
+        "today_date": today_date
     }
 
 
@@ -996,16 +1063,25 @@ Return JSON: {{"stance": "contested|supported|insufficient", "counterpoint": "..
 
     cited_indices = data.get("cited", [])
     real_sources = []
+    cited_sources_info = []
     for idx in cited_indices:
         if isinstance(idx, int) and 1 <= idx <= len(tavily_results):
-            url = tavily_results[idx - 1].get("url", "")
+            raw_s = tavily_results[idx - 1]
+            url = raw_s.get("url", "")
             if url and url not in real_sources:
                 real_sources.append(url)
+                pub_d = extract_source_publish_date(raw_s)
+                cited_sources_info.append({
+                    "url": url,
+                    "publish_date": pub_d,
+                    "content": raw_s.get("content", "")
+                })
 
     return {
         "stance": data.get("stance", "insufficient"),
         "counterpoint": data.get("counterpoint", ""),
         "sources": real_sources,
+        "cited_sources_info": cited_sources_info,
         "raw_agent_output": data,
         "tavily_count": len(tavily_results),
         "model_used": model_used,
@@ -1348,11 +1424,19 @@ Return JSON:
     cited_indices = data.get("cited", [])
 
     real_sources = []
+    cited_sources_info = []
     for idx in cited_indices:
         if isinstance(idx, int) and 1 <= idx <= len(tavily_results):
-            url = tavily_results[idx - 1].get("url", "")
+            raw_s = tavily_results[idx - 1]
+            url = raw_s.get("url", "")
             if url and url not in real_sources:
                 real_sources.append(url)
+                pub_d = extract_source_publish_date(raw_s)
+                cited_sources_info.append({
+                    "url": url,
+                    "publish_date": pub_d,
+                    "content": raw_s.get("content", "")
+                })
 
     # Task 7 rule:
     # Remove the who_argues gate. For contested claims, show a card when
@@ -1372,6 +1456,7 @@ Return JSON:
         "argument": argument,
         "counterpoint": argument,
         "sources": real_sources,
+        "cited_sources_info": cited_sources_info,
         "show_card": show_card,
         "hidden_reason": hidden_reason,
         "raw_agent_output": data,
@@ -1491,24 +1576,34 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
 
         counterpoint_text = res.get("summary") or res.get("argument") or res.get("counterpoint", "")
         sources_text = res.get("sources_text", "")
+        cited_sources_info = res.get("cited_sources_info", [])
+        if not cited_sources_info and res.get("sources"):
+            # Fallback for any pipeline version that doesn't build cited_sources_info
+            for s_url in res.get("sources", []):
+                cited_sources_info.append({"url": s_url, "publish_date": "unknown", "content": ""})
+
         judge_output = None
 
-        # Task 10: Judge step
+        # Task 10 & 11: Judge step
         # If card is otherwise displayable and JUDGE_MODE != 'off', invoke agent_judge_card
         if show_card and JUDGE_MODE != "off":
-            judge_output = await agent_judge_card(claim_text, counterpoint_text, sources_text)
-            judge_passes = judge_output.get("passes", False)
+            judge_output = await agent_judge_card(claim_text, counterpoint_text, cited_sources_info, today_date=today_date)
             judge_argues = judge_output.get("argues_against", "no")
             judge_scope = judge_output.get("same_topic_and_scope", "no")
             judge_period = judge_output.get("evidence_period_matches", "unclear")
+            judge_passes_log = judge_output.get("passes_log", False)
+            judge_passes_enforce = judge_output.get("passes_enforce", False)
+            source_dates_used = judge_output.get("source_dates", [])
 
             if JUDGE_MODE == "enforce":
-                if not judge_passes:
+                # In enforce mode treat "unclear" as "no", so must satisfy passes_enforce
+                if not judge_passes_enforce:
                     show_card = False
-                    hidden_reason = f"Judge enforce failed: argues_against={judge_argues}, scope={judge_scope}, period={judge_period}"
+                    hidden_reason = f"Judge enforce failed: argues_against={judge_argues}, scope={judge_scope}, period={judge_period} (dates: {source_dates_used})"
             else: # JUDGE_MODE == "log"
-                hypothetical = "PASS" if judge_passes else "HIDE"
+                hypothetical = "PASS" if judge_passes_log else "HIDE"
                 print(f"  ⚖️ [Judge Log (dry-run)]: {hypothetical} | argues_against={judge_argues}, scope={judge_scope}, period={judge_period} (latency: {judge_output.get('latency', 0):.2f}s)", flush=True)
+                print(f"     📅 [Dates used]: Today={today_date} | Sources={source_dates_used}", flush=True)
 
         stance = res.get("stance", "contested" if PROMPT_VERSION == "v1" else "insufficient")
         raw_output = res.get("raw_agent_output", res)
