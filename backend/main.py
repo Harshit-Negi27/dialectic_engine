@@ -35,6 +35,10 @@ try:
 except ValueError:
     RELEVANCE_THRESHOLD = 0.25
 
+# Task 10 configurations (Judge step):
+JUDGE_MODE = os.getenv("JUDGE_MODE", "log").strip().lower()  # "off" | "log" | "enforce"
+JUDGE_MODEL = os.getenv("JUDGE_MODEL", "gpt-4o")
+
 # Hard drop by domain: social, repost sites, and aggregators
 HARD_DROP_DOMAINS = [
     "bsky.app",
@@ -162,6 +166,104 @@ async def _safe_llm_json_counterpoint(messages: list, temperature: float = 0.2, 
     data = await _safe_llm_json(messages, temperature=temperature, retries=retries)
     latency = time.time() - fallback_start
     return data, fallback_model, latency
+
+
+async def agent_judge_card(claim: str, counterpoint: str, cited_sources_text: str) -> dict:
+    """Judge step (Task 10): Evaluates drafted counterpoint cards at temperature 0.
+    Input: claim, counterpoint, cited source text.
+    Output JSON:
+    {
+      "argues_against": "yes|partly|no",
+      "same_topic_and_scope": "yes|no",
+      "evidence_period_matches": "yes|no|unclear"
+    }"""
+    target_model = JUDGE_MODEL or "gpt-4o"
+    system_prompt = (
+        "You are a strict, impartial editorial judge evaluating counterpoint cards. "
+        "Your task is to judge whether a drafted counterpoint card genuinely challenges a claim using valid, timely evidence.\n"
+        "Definitions:\n"
+        "- argues_against: 'yes' if the evidence and counterpoint clearly contradict or limit the claim as worded; 'partly' if it complicates or qualifies it; 'no' if it agrees with the claim, argues a strawman, or provides no real counter-evidence.\n"
+        "- same_topic_and_scope: 'yes' if the counterpoint addresses what the claim asserts in topic, population, and metric; 'no' if it shifts scope (e.g. general population vs business surveys, different definitions).\n"
+        "- evidence_period_matches: 'yes' if the timeframe of the evidence is appropriate for the claim; 'no' if outdated historical data is used to rebut a claim about a recent trend; 'unclear' if timeframe cannot be determined.\n"
+        "Return ONLY a valid JSON object with exactly these three keys."
+    )
+    user_prompt = f"""Claim: "{claim}"
+
+Drafted Counterpoint: "{counterpoint}"
+
+Cited Source Text:
+{cited_sources_text[:4000]}
+
+Return JSON:
+{{
+  "argues_against": "yes|partly|no",
+  "same_topic_and_scope": "yes|no",
+  "evidence_period_matches": "yes|no|unclear"
+}}"""
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt}
+    ]
+
+    start_time = time.time()
+    model_used = target_model
+    data = None
+    try:
+        resp = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=target_model,
+                temperature=0.0,
+                response_format={"type": "json_object"},
+                messages=messages,
+            ),
+            timeout=20.0
+        )
+        data = json.loads(resp.choices[0].message.content)
+    except Exception as e:
+        fallback_reason = "timeout (>20s)" if isinstance(e, asyncio.TimeoutError) else f"error ({type(e).__name__}: {e})"
+        print(f"  ⚠️ [JUDGE_MODEL fallback] Model '{target_model}' failed due to {fallback_reason}. Retrying with 'gpt-4o-mini'...", flush=True)
+        model_used = "gpt-4o-mini"
+        data = await _safe_llm_json(messages, temperature=0.0, retries=1)
+
+    latency = time.time() - start_time
+
+    if not isinstance(data, dict):
+        return {
+            "argues_against": "no",
+            "same_topic_and_scope": "no",
+            "evidence_period_matches": "unclear",
+            "model_used": model_used,
+            "latency": latency,
+            "error": "Failed to obtain JSON from judge"
+        }
+
+    argues_against = str(data.get("argues_against", "no")).strip().lower()
+    same_topic_and_scope = str(data.get("same_topic_and_scope", "no")).strip().lower()
+    evidence_period_matches = str(data.get("evidence_period_matches", "unclear")).strip().lower()
+
+    # Normalize values
+    if argues_against not in ("yes", "partly", "no"):
+        argues_against = "no"
+    if same_topic_and_scope not in ("yes", "no"):
+        same_topic_and_scope = "no"
+    if evidence_period_matches not in ("yes", "no", "unclear"):
+        evidence_period_matches = "unclear"
+
+    passes = (
+        argues_against in ("yes", "partly")
+        and same_topic_and_scope == "yes"
+        and evidence_period_matches != "no"
+    )
+
+    return {
+        "argues_against": argues_against,
+        "same_topic_and_scope": same_topic_and_scope,
+        "evidence_period_matches": evidence_period_matches,
+        "passes": passes,
+        "model_used": model_used,
+        "latency": latency
+    }
 
 
 def normalize_url(url: str) -> str:
@@ -910,6 +1012,7 @@ Return JSON: {{"stance": "contested|supported|insufficient", "counterpoint": "..
         "latency": latency,
         "relevance_scores": relevance_scores if 'relevance_scores' in locals() else [],
         "relevance_hidden_reason": hidden_reason if 'hidden_reason' in locals() and hidden_reason else "",
+        "sources_text": sources_text,
     }
 
 
@@ -1276,6 +1379,7 @@ Return JSON:
         "model_used": model_used,
         "latency": latency,
         "relevance_scores": relevance_scores if 'relevance_scores' in locals() else [],
+        "sources_text": sources_text,
     }
 
 
@@ -1307,7 +1411,7 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
     print(f"\n[Analysis Generator] Today: {today_date} | Published: {published_date} | Page URL: {page_url} | Version: {PROMPT_VERSION}", flush=True)
 
     # Check cache with composite cache key
-    cache_version_key = f"{PROMPT_VERSION}:{COUNTERPOINT_MODEL}:{RELEVANCE_MODE}:{RELEVANCE_THRESHOLD}"
+    cache_version_key = f"{PROMPT_VERSION}:{COUNTERPOINT_MODEL}:{RELEVANCE_MODE}:{RELEVANCE_THRESHOLD}:{JUDGE_MODE}:{JUDGE_MODEL}"
     cached = await asyncio.to_thread(get_cached_analysis, text, cache_version_key)
     if cached:
         yield json.dumps({"status": "complete", "data": cached}) + "\n"
@@ -1385,6 +1489,27 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
             res["show_card"] = show_card
             res["hidden_reason"] = hidden_reason
 
+        counterpoint_text = res.get("summary") or res.get("argument") or res.get("counterpoint", "")
+        sources_text = res.get("sources_text", "")
+        judge_output = None
+
+        # Task 10: Judge step
+        # If card is otherwise displayable and JUDGE_MODE != 'off', invoke agent_judge_card
+        if show_card and JUDGE_MODE != "off":
+            judge_output = await agent_judge_card(claim_text, counterpoint_text, sources_text)
+            judge_passes = judge_output.get("passes", False)
+            judge_argues = judge_output.get("argues_against", "no")
+            judge_scope = judge_output.get("same_topic_and_scope", "no")
+            judge_period = judge_output.get("evidence_period_matches", "unclear")
+
+            if JUDGE_MODE == "enforce":
+                if not judge_passes:
+                    show_card = False
+                    hidden_reason = f"Judge enforce failed: argues_against={judge_argues}, scope={judge_scope}, period={judge_period}"
+            else: # JUDGE_MODE == "log"
+                hypothetical = "PASS" if judge_passes else "HIDE"
+                print(f"  ⚖️ [Judge Log (dry-run)]: {hypothetical} | argues_against={judge_argues}, scope={judge_scope}, period={judge_period} (latency: {judge_output.get('latency', 0):.2f}s)", flush=True)
+
         stance = res.get("stance", "contested" if PROMPT_VERSION == "v1" else "insufficient")
         raw_output = res.get("raw_agent_output", res)
         tavily_count = res.get("tavily_count", 0)
@@ -1398,6 +1523,8 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
         print(f"\n[Claim {order_index + 1}/{total_claims}]: {claim_text}", flush=True)
         if model_used is not None and latency is not None:
             print(f"  • Model: {model_used} (latency: {latency:.2f}s)", flush=True)
+        if judge_output is not None:
+            print(f"  • Judge ({judge_output.get('model_used')}): {json.dumps(judge_output)}", flush=True)
         if PROMPT_VERSION == "v6":
             print(f"  • Claim kind: {claim_kind}", flush=True)
             print(f"  • Search query: {search_query}", flush=True)
@@ -1420,7 +1547,7 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
             "order_index": order_index,
             "claim": claim_text,
             "claim_kind": claim_kind,
-            "counterpoint": res.get("summary") or res.get("argument") or res.get("counterpoint", "Analysis failed."),
+            "counterpoint": counterpoint_text or "Analysis failed.",
             "sources": res.get("sources", []),
             "stance": stance,
             "consensus": res.get("consensus", None),
@@ -1428,6 +1555,7 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
             "argument": res.get("argument", None),
             "show_card": show_card,
             "hidden_reason": hidden_reason,
+            "judge_output": judge_output,
             "time_bound": time_bound,
             "deadline": deadline,
             "deadline_passed": deadline_passed,
@@ -1437,10 +1565,21 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
     
     full_claims_data = []
     completed_count = 0
+    shown_cards_streamed = 0
+    max_cards = 3 if JUDGE_MODE == "enforce" else 5
 
     # Stream each claim to the frontend the instant it is ready!
     for coro in asyncio.as_completed(claim_tasks):
         claim_obj = await coro
+        
+        # Enforce max card cap
+        if claim_obj.get("show_card", False):
+            if shown_cards_streamed >= max_cards:
+                claim_obj["show_card"] = False
+                claim_obj["hidden_reason"] = f"Capped at max {max_cards} cards"
+            else:
+                shown_cards_streamed += 1
+
         full_claims_data.append(claim_obj)
         completed_count += 1
         yield json.dumps({
