@@ -38,6 +38,8 @@ def get_cached_analysis(text: str, version: str = ""):
     
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS analysis_cache 
+                 (text_hash TEXT PRIMARY KEY, json_response TEXT, created_at REAL)''')
     c.execute("SELECT json_response FROM analysis_cache WHERE text_hash=?", (text_hash,))
     row = c.fetchone()
     conn.close()

@@ -16,6 +16,7 @@ import time
 import math
 import re
 from datetime import datetime, date
+from backend.database import init_db, get_cached_analysis, save_analysis_to_cache
 from backend.youtube_utils import get_transcript_text
 
 env_path = Path(__file__).parent / ".env"
@@ -206,12 +207,13 @@ def extract_source_publish_date(source: dict) -> str:
     return "unknown"
 
 
-async def agent_judge_card(claim: str, counterpoint: str, cited_sources_info: list[dict], today_date: str = None) -> dict:
-    """Judge step (Task 10 & 11): Evaluates drafted counterpoint cards at temperature 0.
-    Input: claim, counterpoint, cited_sources_info (list of dict with url, publish_date, content), today_date.
+async def agent_judge_card(claim: str, cited_sources_info: list[dict], today_date: str = None) -> dict:
+    """Judge step: Evaluates whether the cited sources genuinely challenge the claim at temperature 0.
+    Does NOT see any drafted counterpoint. Input: claim and cited source text (with publish dates) only.
     Output JSON:
     {
-      "argues_against": "yes|partly|no",
+      "source_says": "<one sentence: what the sources say that bears on the claim>",
+      "direction": "against|for|mixed|unrelated",
       "same_topic_and_scope": "yes|no",
       "evidence_period_matches": "yes|no|unclear"
     }"""
@@ -220,15 +222,21 @@ async def agent_judge_card(claim: str, counterpoint: str, cited_sources_info: li
 
     target_model = JUDGE_MODEL or "gpt-4o"
     system_prompt = (
-        "You are a strict, impartial editorial judge evaluating counterpoint cards. "
-        "Your task is to judge whether a drafted counterpoint card genuinely challenges a claim using valid, timely evidence.\n"
-        "Definitions:\n"
-        "- argues_against: 'yes' if the evidence and counterpoint clearly contradict or limit the claim as worded; 'partly' if it complicates or qualifies it; 'no' if it agrees with the claim, argues a strawman, or provides no real counter-evidence.\n"
-        "- same_topic_and_scope: 'yes' if the counterpoint addresses what the claim asserts in topic, population, and metric; 'no' if it shifts scope (e.g. general population vs business surveys, different definitions).\n"
+        "You are a strict, impartial editorial judge evaluating whether cited source evidence genuinely challenges a claim. "
+        "Base your judgment ONLY on the claim and the cited source text.\n"
+        "Definitions & Rules:\n"
+        "- source_says: One concise sentence stating what the cited sources say that bears on the claim.\n"
+        "- direction: 'for' if the source agrees with or restates the claim, even with different wording or rounding; "
+        "'against' ONLY if it contradicts or limits what the claim literally says; "
+        "'mixed' if the sources contain substantial evidence both for and against the claim as worded; "
+        "'unrelated' if the sources do not address or bear on the claim.\n"
+        "- same_topic_and_scope: 'no' if the source covers a different poll, study, company, metric, population, or time period than the claim; "
+        "'yes' ONLY if it matches the claim's exact subject, poll/study, company, metric, and scope.\n"
         "- evidence_period_matches: Evaluate evidence freshness relative to Today's Date. "
-        "STRICT PERIOD RULE: If the claim is about the current state, an ongoing situation, or a recent trend, and the newest cited evidence is over 18 months old (relative to Today's Date) or has an unknown date, evidence_period_matches MUST be 'no'. "
-        "If evidence is within 18 months or appropriately matches the historical claim timeframe, answer 'yes'. If timeframe cannot be established, answer 'unclear'.\n"
-        "Return ONLY a valid JSON object with exactly these three keys."
+        "PERIOD RULE: If a source's publish date is unknown, set evidence_period_matches to 'unclear' (do NOT set 'no'). "
+        "Return 'no' ONLY when an explicit date (from the source metadata, URL, or text) clearly proves the evidence is outdated or over 18 months old for what the claim asserts. "
+        "If the evidence is verified to be within 18 months or appropriately matches the claim's historical timeframe, return 'yes'.\n"
+        "Return ONLY a valid JSON object with exactly these four keys."
     )
 
     sources_block_lines = []
@@ -246,14 +254,13 @@ async def agent_judge_card(claim: str, counterpoint: str, cited_sources_info: li
 
 Claim: "{claim}"
 
-Drafted Counterpoint: "{counterpoint}"
-
 Cited Sources with Detected Publish Dates:
 {sources_block_text[:4000]}
 
 Return JSON:
 {{
-  "argues_against": "yes|partly|no",
+  "source_says": "<one sentence: what the sources say that bears on the claim>",
+  "direction": "against|for|mixed|unrelated",
   "same_topic_and_scope": "yes|no",
   "evidence_period_matches": "yes|no|unclear"
 }}"""
@@ -287,41 +294,43 @@ Return JSON:
 
     if not isinstance(data, dict):
         return {
-            "argues_against": "no",
+            "source_says": "",
+            "direction": "unrelated",
             "same_topic_and_scope": "no",
             "evidence_period_matches": "no",
+            "passes_log": False,
+            "passes_enforce": False,
             "model_used": model_used,
             "latency": latency,
             "source_dates": source_dates_summary,
+            "today_date": today_date,
             "error": "Failed to obtain JSON from judge"
         }
 
-    argues_against = str(data.get("argues_against", "no")).strip().lower()
+    source_says = str(data.get("source_says", "")).strip()
+    direction = str(data.get("direction", "unrelated")).strip().lower()
     same_topic_and_scope = str(data.get("same_topic_and_scope", "no")).strip().lower()
     evidence_period_matches = str(data.get("evidence_period_matches", "unclear")).strip().lower()
 
     # Normalize values
-    if argues_against not in ("yes", "partly", "no"):
-        argues_against = "no"
+    if direction not in ("against", "for", "mixed", "unrelated"):
+        direction = "unrelated"
     if same_topic_and_scope not in ("yes", "no"):
         same_topic_and_scope = "no"
     if evidence_period_matches not in ("yes", "no", "unclear"):
         evidence_period_matches = "unclear"
 
-    # Enforce rule: In enforce mode, "unclear" is treated as "no" (handled in pipeline or passes flag)
-    passes_log = (
-        argues_against in ("yes", "partly")
+    # Enforce rule: show card ONLY if direction == "against", same_topic_and_scope == "yes", and evidence_period_matches != "no"
+    passes_enforce = (
+        direction == "against"
         and same_topic_and_scope == "yes"
         and evidence_period_matches != "no"
     )
-    passes_enforce = (
-        argues_against in ("yes", "partly")
-        and same_topic_and_scope == "yes"
-        and evidence_period_matches == "yes"
-    )
+    passes_log = passes_enforce
 
     return {
-        "argues_against": argues_against,
+        "source_says": source_says,
+        "direction": direction,
         "same_topic_and_scope": same_topic_and_scope,
         "evidence_period_matches": evidence_period_matches,
         "passes_log": passes_log,
@@ -1585,24 +1594,25 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
         judge_output = None
 
         # Task 10 & 11: Judge step
-        # If card is otherwise displayable and JUDGE_MODE != 'off', invoke agent_judge_card
+        # If card is otherwise displayable and JUDGE_MODE != 'off', invoke agent_judge_card (claim + cited sources only)
         if show_card and JUDGE_MODE != "off":
-            judge_output = await agent_judge_card(claim_text, counterpoint_text, cited_sources_info, today_date=today_date)
-            judge_argues = judge_output.get("argues_against", "no")
+            judge_output = await agent_judge_card(claim_text, cited_sources_info, today_date=today_date)
+            judge_source_says = judge_output.get("source_says", "")
+            judge_direction = judge_output.get("direction", "unrelated")
             judge_scope = judge_output.get("same_topic_and_scope", "no")
             judge_period = judge_output.get("evidence_period_matches", "unclear")
-            judge_passes_log = judge_output.get("passes_log", False)
             judge_passes_enforce = judge_output.get("passes_enforce", False)
             source_dates_used = judge_output.get("source_dates", [])
 
             if JUDGE_MODE == "enforce":
-                # In enforce mode treat "unclear" as "no", so must satisfy passes_enforce
+                # In enforce mode show a card ONLY if direction is "against", scope is "yes", and period is not "no"
                 if not judge_passes_enforce:
                     show_card = False
-                    hidden_reason = f"Judge enforce failed: argues_against={judge_argues}, scope={judge_scope}, period={judge_period} (dates: {source_dates_used})"
+                    hidden_reason = f"Judge enforce failed: direction={judge_direction}, scope={judge_scope}, period={judge_period} (dates: {source_dates_used})"
             else: # JUDGE_MODE == "log"
-                hypothetical = "PASS" if judge_passes_log else "HIDE"
-                print(f"  ⚖️ [Judge Log (dry-run)]: {hypothetical} | argues_against={judge_argues}, scope={judge_scope}, period={judge_period} (latency: {judge_output.get('latency', 0):.2f}s)", flush=True)
+                hypothetical = "PASS" if judge_passes_enforce else "HIDE"
+                print(f"  ⚖️ [Judge Log (dry-run)]: {hypothetical} | direction={judge_direction}, scope={judge_scope}, period={judge_period} (latency: {judge_output.get('latency', 0):.2f}s)", flush=True)
+                print(f"     💬 [Source says]: {judge_source_says}", flush=True)
                 print(f"     📅 [Dates used]: Today={today_date} | Sources={source_dates_used}", flush=True)
 
         stance = res.get("stance", "contested" if PROMPT_VERSION == "v1" else "insufficient")
@@ -1619,6 +1629,7 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
         if model_used is not None and latency is not None:
             print(f"  • Model: {model_used} (latency: {latency:.2f}s)", flush=True)
         if judge_output is not None:
+            print(f"  • Judge source_says: {judge_output.get('source_says', '')}", flush=True)
             print(f"  • Judge ({judge_output.get('model_used')}): {json.dumps(judge_output)}", flush=True)
         if PROMPT_VERSION == "v6":
             print(f"  • Claim kind: {claim_kind}", flush=True)
