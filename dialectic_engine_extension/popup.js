@@ -18,12 +18,13 @@ document.getElementById("analyze").addEventListener("click", async () => {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     let payloadText = "";
+    let publishedDate = null;
 
     if (tab.url.includes("youtube.com") || tab.url.includes("youtu.be")) {
       try {
         const response = await chrome.tabs.sendMessage(tab.id, { action: "GET_YOUTUBE_DATA" });
 
-        if (response && response.transcript) {
+        if (response && response.transcript && response.transcript.trim()) {
           payloadText = response.transcript;
         } else {
           throw new Error("Local extraction failed");
@@ -33,13 +34,14 @@ document.getElementById("analyze").addEventListener("click", async () => {
           const videoId = extractVideoId(tab.url);
           const pipedTranscript = await fetchTranscriptFromPiped(videoId);
 
-          if (pipedTranscript) {
+          if (pipedTranscript && pipedTranscript.trim()) {
             payloadText = pipedTranscript;
           } else {
             throw new Error("API failed");
           }
         } catch (apiError) {
-          payloadText = `[TRANSCRIPT MISSING] Title: ${tab.title}`;
+          // Fall back to sending the YouTube URL so the backend fetches the transcript via youtube_transcript_api
+          payloadText = tab.url;
         }
       }
     } else {
