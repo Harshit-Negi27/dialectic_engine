@@ -29,7 +29,7 @@ tavily_client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
 # "v1" = original prompts, "v2" = improved prompts, "v3" = strict claims, "v4" = scope check, "v5" = evidence & verifier, "v6" = perspective & contested/factual pipeline (default)
 PROMPT_VERSION = os.getenv("PROMPT_VERSION", "v6")
 
-# Task 9 configurations:
+# Counterpoint & relevance settings
 COUNTERPOINT_MODEL = os.getenv("COUNTERPOINT_MODEL", "gpt-4o-mini")
 RELEVANCE_MODE = os.getenv("RELEVANCE_MODE", "log").strip().lower()  # "off" | "log" | "enforce"
 try:
@@ -37,7 +37,7 @@ try:
 except ValueError:
     RELEVANCE_THRESHOLD = 0.25
 
-# Task 10 configurations (Judge step):
+# Judge settings
 JUDGE_MODE = os.getenv("JUDGE_MODE", "log").strip().lower()  # "off" | "log" | "enforce"
 JUDGE_MODEL = os.getenv("JUDGE_MODEL", "gpt-4o")
 
@@ -115,7 +115,7 @@ app.add_middleware(
 )
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────
+# Helpers
 
 async def _safe_llm_json(messages: list, temperature: float = 0.2, retries: int = 1) -> dict | None:
     """Call GPT-4o-mini with json_object format. On malformed JSON, retry once.
@@ -208,7 +208,7 @@ def extract_source_publish_date(source: dict) -> str:
 
 
 async def agent_judge_card(claim: str, counterpoint: str, cited_sources_info: list[dict], today_date: str = None) -> dict:
-    """Judge step (Task 10 & 11): Evaluates drafted counterpoint cards at temperature 0.
+    """Evaluates drafted counterpoint cards at temperature 0.
     Input: claim, counterpoint, cited_sources_info (list of dict with url, publish_date, content), today_date.
     Output JSON:
     {
@@ -377,18 +377,17 @@ def _get_domain_priority_rank(url: str) -> int:
 
 
 def filter_and_dedupe_tavily_results(results: list, page_url: str = "", claim_text: str = "") -> list:
-    """Filter Tavily results following Task 9 Part B rules:
-    Stage 1: Hard drop by domain (social, repost, aggregators, page being analyzed), dedupe by normalized URL.
-    Stage 2: Priority ordering (Tier 1 first, Tier 3 last).
-    Stage 3: Relevance scoring via embeddings (if RELEVANCE_MODE != 'off').
-    Logs detailed per-claim breakdown of before/after counts and reasons."""
+    """Filter and priority-sort Tavily results:
+    1. Hard drop by domain and dedupe by normalized URL.
+    2. Priority ordering (Tier 1 first, Tier 3 last).
+    Logs before/after counts and drop reasons."""
     count_initial = len(results)
     norm_page = normalize_url(page_url) if page_url else ""
     seen_urls = set()
     cleaned = []
     dropped_reasons = []
 
-    # ── Stage 1: Hard drop & dedupe ──────────────────────────────────────────
+    # Stage 1: Hard drop & dedupe
     for r in results:
         url = r.get("url", "")
         if not url:
@@ -431,7 +430,7 @@ def filter_and_dedupe_tavily_results(results: list, page_url: str = "", claim_te
 
     count_after_hard_drop = len(cleaned)
 
-    # ── Stage 2: Priority ordering (reorder, do NOT drop) ─────────────────────
+    # Stage 2: Priority ordering (reorder, do NOT drop)
     # Sort stably so original ranking is preserved within the same priority tier
     cleaned.sort(key=lambda r: _get_domain_priority_rank(r.get("url", "")))
     count_after_priority = len(cleaned)
@@ -463,7 +462,7 @@ def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
 
 
 async def apply_relevance_filter(claim: str, results: list) -> tuple[list, list[dict], str]:
-    """Task 9 Part B.3: Relevance check using OpenAI text-embedding-3-small in one batched call.
+    """Relevance check using OpenAI text-embedding-3-small in one batched call.
     Computes cosine similarity between the claim and (title + first 600 chars of content) for each source.
     - RELEVANCE_MODE == 'off': returns results unchanged.
     - RELEVANCE_MODE == 'log': logs scores, returns results unchanged.
@@ -532,7 +531,7 @@ async def apply_relevance_filter(claim: str, results: list) -> tuple[list, list[
     return surviving_results, score_records, hidden_reason
 
 
-# ── Summarizer (unchanged across versions) ───────────────────────────────
+# Summarizer
 
 async def agent_summarize(text: str) -> str:
     try:
@@ -548,7 +547,7 @@ async def agent_summarize(text: str) -> str:
     except: return "Summary unavailable."
 
 
-# ── Claim Extraction ─────────────────────────────────────────────────────
+# Claim Extraction
 
 async def agent_extract_claims_v1(text: str) -> list:
     """Original v1 prompt. Returns a list of plain claim strings."""
@@ -885,7 +884,7 @@ async def agent_extract_claims(text: str, published_date: str = None, today_date
     return await agent_extract_claims_v6(text)
 
 
-# ── Counterpoint / RAG ───────────────────────────────────────────────────
+# Counterpoint / RAG
 
 async def agent_rag_and_counterpoint_v1(claim: str) -> dict:
     """Original v1 prompt. Searches Tavily with the raw claim text."""
@@ -1179,7 +1178,7 @@ Return JSON:
     }
 
 
-# ── Evidence Agent v5 & Verifier v5 ──────────────────────────────────────
+# Evidence Agent v5 & Verifier v5
 
 async def agent_evidence_v5(claim: str, settling_evidence: str, today_date: str, search_query: str) -> dict:
     """Evidence agent v5. Finds neutral sources, extracts verbatim key_quote, measures, and summary."""
@@ -1436,10 +1435,7 @@ Return JSON:
                     "content": raw_s.get("content", "")
                 })
 
-    # Task 7 rule:
-    # Remove the who_argues gate. For contested claims, show a card when
-    # "argument" is non-empty AND at least one valid index in "cited" maps to a real source.
-    # Treat who_argues as optional (ignore it if empty).
+    # Show card when argument is non-empty and at least one cited index maps to a real source
     if 'hidden_reason' in locals() and hidden_reason:
         # Dropped by relevance filter or search
         show_card = False
@@ -1484,7 +1480,7 @@ async def agent_rag_and_counterpoint(claim: str, search_query: str = "", settlin
     return await agent_rag_and_counterpoint_v3(claim, search_query or claim, page_url=page_url)
 
 
-# ── The Generator (Streaming Logic) ──────────────────────────────────────
+# Streaming Generator
 
 async def analysis_generator(text: str, published_date: str = None, today_date: str = None, page_url: str = ""):
     """Yields chunks of data as they become available."""
@@ -1582,7 +1578,7 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
 
         judge_output = None
 
-        # Task 10 & 11: Judge step
+        # Judge step
         # If card is otherwise displayable and JUDGE_MODE != 'off', invoke agent_judge_card
         if show_card and JUDGE_MODE != "off":
             judge_output = await agent_judge_card(claim_text, counterpoint_text, cited_sources_info, today_date=today_date)
@@ -1693,7 +1689,7 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
 
 
 
-# ── Endpoints ────────────────────────────────────────────────────────────
+# Endpoints
 
 @app.get("/health")
 @app.get("/")

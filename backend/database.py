@@ -4,7 +4,6 @@ import json
 import time
 from pathlib import Path
 
-# Define DB path inside the backend folder
 DB_PATH = Path(__file__).parent / "cache.db"
 SEVEN_DAYS_IN_SECONDS = 7 * 24 * 60 * 60 
 
@@ -17,11 +16,7 @@ def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS analysis_cache 
                  (text_hash TEXT PRIMARY KEY, json_response TEXT, created_at REAL)''')
     
-    # Auto-cleanup Logic
-    
     cutoff_time = time.time() - SEVEN_DAYS_IN_SECONDS
-    
-    # Delete anything older than that cutoff
     c.execute("DELETE FROM analysis_cache WHERE created_at < ?", (cutoff_time,))
     deleted_count = c.rowcount
     
@@ -57,7 +52,6 @@ def save_analysis_to_cache(text: str, data: dict, version: str = ""):
     
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    # Insert the hash, the data, AND the current time
     c.execute("INSERT OR REPLACE INTO analysis_cache VALUES (?, ?, ?)", 
               (text_hash, json.dumps(data), current_time))
     conn.commit()

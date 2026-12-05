@@ -24,7 +24,6 @@ def get_transcript_text(video_url: str) -> str:
     try:
         ytt = YouTubeTranscriptApi()
         
-        # Get the list of all available transcripts
         transcript_list = ytt.list(video_id)
         
         transcript = None
@@ -36,7 +35,6 @@ def get_transcript_text(video_url: str) -> str:
             try:
                 transcript = transcript_list.find_generated_transcript(['en', 'en-US', 'en-GB'])
             except:
-                # Fallback
                 print(" No English found. falling back to first available language.")
                 for t in transcript_list:
                     transcript = t
@@ -45,10 +43,7 @@ def get_transcript_text(video_url: str) -> str:
         if not transcript:
             return None
 
-        # Fetch the data
         full_data = transcript.fetch()
-        
-        # Combine text
         full_text = " ".join([item.text for item in full_data])
         return full_text
 
