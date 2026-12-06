@@ -26,6 +26,7 @@ document.getElementById("analyze").addEventListener("click", async () => {
 
         if (response && response.transcript && response.transcript.trim()) {
           payloadText = response.transcript;
+          publishedDate = response.published || response.publishedDate || null;
         } else {
           throw new Error("Local extraction failed");
         }
@@ -201,7 +202,7 @@ document.getElementById("analyze").addEventListener("click", async () => {
 
 async function fetchBackendAnalysis(text, publishedDate = null, pageUrl = null) {
   // Try local backend first (if running during development), otherwise fallback to production Render
-  const payload = JSON.stringify({ text, published_date: publishedDate, page_url: pageUrl });
+  const payload = JSON.stringify({ text, published: publishedDate, published_date: publishedDate, page_url: pageUrl });
   try {
     const localRes = await fetch("http://127.0.0.1:8000/analyze", {
       method: "POST",
