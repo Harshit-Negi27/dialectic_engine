@@ -116,6 +116,21 @@ document.getElementById("analyze").addEventListener("click", async () => {
     const connectTime = ((Date.now() - connectStart) / 1000).toFixed(2);
     console.log(`[Dialectic] Connected to ${target} in ${connectTime}s (Published date: ${publishedDate || "Unknown"}, Page: ${pageUrl})`);
 
+    if (response.status === 429) {
+      loading.style.display = "none";
+      let limitMsg = "Daily limit reached. Try again tomorrow.";
+      try {
+        const errData = await response.json();
+        if (errData && errData.message) limitMsg = errData.message;
+      } catch (e) {}
+      statusDiv.innerHTML = `<span style="color:red">[${target}] ${limitMsg}</span>`;
+      return;
+    }
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
     loading.style.display = "none";
 
     const reader = response.body.getReader();
@@ -209,7 +224,7 @@ async function fetchBackendAnalysis(text, publishedDate = null, pageUrl = null) 
       headers: { "Content-Type": "application/json; charset=utf-8" },
       body: payload,
     });
-    if (localRes.ok) {
+    if (localRes.ok || localRes.status === 429) {
       return { response: localRes, target: "Local (127.0.0.1:8000)" };
     }
   } catch (e) {

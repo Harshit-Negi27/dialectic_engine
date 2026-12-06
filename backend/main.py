@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
 from tavily import TavilyClient
 from openai import AsyncOpenAI
@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 import time
 import math
 import re
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from backend.database import init_db, get_cached_analysis, save_analysis_to_cache
 from backend.youtube_utils import get_transcript_text
 
@@ -40,6 +40,22 @@ except ValueError:
 # Judge settings
 JUDGE_MODE = os.getenv("JUDGE_MODE", "log").strip().lower()  # "off" | "log" | "enforce"
 JUDGE_MODEL = os.getenv("JUDGE_MODEL", "gpt-4o")
+
+# Rate limit settings (per UTC day)
+try:
+    DAILY_LIMIT_PER_IP = int(os.getenv("DAILY_LIMIT_PER_IP", "5"))
+except ValueError:
+    DAILY_LIMIT_PER_IP = 5
+try:
+    DAILY_LIMIT_GLOBAL = int(os.getenv("DAILY_LIMIT_GLOBAL", "100"))
+except ValueError:
+    DAILY_LIMIT_GLOBAL = 100
+
+_rate_limit_state = {
+    "utc_date": datetime.now(timezone.utc).date().isoformat(),
+    "global_count": 0,
+    "ip_counts": {},
+}
 
 # Hard drop by domain: social, repost sites, and aggregators
 HARD_DROP_DOMAINS = [
@@ -1482,7 +1498,7 @@ async def agent_rag_and_counterpoint(claim: str, search_query: str = "", settlin
 
 # Streaming Generator
 
-async def analysis_generator(text: str, published_date: str = None, today_date: str = None, page_url: str = ""):
+async def analysis_generator(text: str, published_date: str = None, today_date: str = None, page_url: str = "", skip_cache: bool = False):
     """Yields chunks of data as they become available."""
     if not today_date:
         today_date = date.today().isoformat()
@@ -1491,10 +1507,11 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
 
     # Check cache with composite cache key
     cache_version_key = f"{PROMPT_VERSION}:{COUNTERPOINT_MODEL}:{RELEVANCE_MODE}:{RELEVANCE_THRESHOLD}:{JUDGE_MODE}:{JUDGE_MODEL}"
-    cached = await asyncio.to_thread(get_cached_analysis, text, cache_version_key)
-    if cached:
-        yield json.dumps({"status": "complete", "data": cached}) + "\n"
-        return
+    if not skip_cache:
+        cached = await asyncio.to_thread(get_cached_analysis, text, cache_version_key)
+        if cached:
+            yield json.dumps({"status": "complete", "data": cached}) + "\n"
+            return
 
     # Launch Summary and Claim Extraction concurrently
     yield json.dumps({"status": "progress", "message": "Analyzing content & extracting claims..."}) + "\n"
@@ -1696,6 +1713,23 @@ async def analysis_generator(text: str, published_date: str = None, today_date: 
 async def health_check():
     return {"status": "ok", "prompt_version": PROMPT_VERSION}
 
+def _get_client_ip(req: Request) -> str:
+    xff = req.headers.get("x-forwarded-for", "")
+    if xff:
+        first_ip = xff.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    return req.client.host if req.client else "unknown"
+
+
+def _reset_rate_limits_if_new_utc_day():
+    today_utc = datetime.now(timezone.utc).date().isoformat()
+    if _rate_limit_state["utc_date"] != today_utc:
+        _rate_limit_state["utc_date"] = today_utc
+        _rate_limit_state["global_count"] = 0
+        _rate_limit_state["ip_counts"] = {}
+
+
 @app.post("/analyze")
 async def analyze(req: Request):
     data = await req.json()
@@ -1722,12 +1756,36 @@ async def analyze(req: Request):
                 media_type="application/x-ndjson"
             )
 
+    # Check cache first; cache hits are never counted or blocked
+    cache_version_key = f"{PROMPT_VERSION}:{COUNTERPOINT_MODEL}:{RELEVANCE_MODE}:{RELEVANCE_THRESHOLD}:{JUDGE_MODE}:{JUDGE_MODEL}"
+    cached = await asyncio.to_thread(get_cached_analysis, raw_text, cache_version_key)
+    stream_headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    }
+    if cached:
+        return StreamingResponse(
+            iter([json.dumps({"status": "complete", "data": cached}) + "\n"]),
+            media_type="application/x-ndjson",
+            headers=stream_headers,
+        )
+
+    # Enforce per-IP and global daily limits only when running the pipeline
+    _reset_rate_limits_if_new_utc_day()
+    client_ip = _get_client_ip(req)
+    ip_count = _rate_limit_state["ip_counts"].get(client_ip, 0)
+    if ip_count >= DAILY_LIMIT_PER_IP or _rate_limit_state["global_count"] >= DAILY_LIMIT_GLOBAL:
+        return JSONResponse(
+            status_code=429,
+            content={"error": "limit_reached", "message": "Daily limit reached. Try again tomorrow."},
+        )
+
+    _rate_limit_state["ip_counts"][client_ip] = ip_count + 1
+    _rate_limit_state["global_count"] += 1
+
     return StreamingResponse(
-        analysis_generator(raw_text, published_date=published_date, today_date=today_date, page_url=page_url),
+        analysis_generator(raw_text, published_date=published_date, today_date=today_date, page_url=page_url, skip_cache=True),
         media_type="application/x-ndjson",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
-        }
+        headers=stream_headers,
     )
